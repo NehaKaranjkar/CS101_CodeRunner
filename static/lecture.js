@@ -353,7 +353,9 @@ async function onGoogle(resp) {
 async function showList() {
   const g = state.gen;
   state.lec = null;
-  const [r, labsR] = await Promise.all([api("GET", "/api/lectures"), api("GET", "/api/labs").catch(() => ({ labs: [] }))]);
+  const [r, labsR, svR] = await Promise.all([api("GET", "/api/lectures"), api("GET", "/api/labs").catch(() => ({ labs: [] })),
+    api("GET", "/api/surveys").catch(() => ({ surveys: [] }))]);
+  const surveys = svR.surveys || [];
   const labs = labsR.labs || [], guestLab = !!labsR.guest;
   if (!fresh(g)) return;
   setBar();
@@ -366,6 +368,11 @@ async function showList() {
     el("span", { class: "lm", text: `Open until ${l.closes}` + (guestLab ? " · guest: nothing is recorded" : l.best === null || l.best === undefined
       ? " · not submitted yet" : ` · your best: ${fmt(l.best)} / ${fmt(l.max_marks)}`) }),
     el("span", { class: "badge", text: "Lab" })));
+  const svCard = (s) => el("li", {}, el("a", { class: "lcard " + (s.open && !s.submitted ? "active" : "past"), href: "#/survey/" + encodeURIComponent(s.id) },
+    el("span", { class: "lt", text: s.title }),
+    el("span", { class: "lm", text: (s.open ? `Open until ${s.deadline}` : `Closed on ${s.deadline}`) + " · "
+      + (s.submitted ? "submitted, thank you!" : s.started ? "draft saved, not submitted yet" : "not started yet") }),
+    el("span", { class: "badge", text: s.submitted ? "Done" : "Survey" })));
   const past = lecs.filter((l) => l.state === "past");            // in topic order, like the others
   const future = lecs.filter((l) => l.state === "future");
   const card = (l) => {
@@ -387,6 +394,7 @@ async function showList() {
       state.me.on_roster ? el("div", { class: "actions" }, el("a", { class: "btn", href: "#/marks", text: "My marks and attendance" }),
         el("a", { class: "btn", href: "#/project", text: "Team project" }),
         el("a", { class: "btn", href: "#/reports", text: "My reports" })) : null),
+    surveys.length ? el("section", {}, el("h2", { text: "Survey" }), el("ul", { class: "llist" }, surveys.map(svCard))) : null,
     now ? el("section", {}, el("h2", { text: "Today" }), el("ul", { class: "llist" }, now)) : null,
     labs.length ? el("section", {}, el("h2", { text: "Labs open now" }),
       el("p", { class: "muted small", text: "You need the lab password from your instructor. Solve the lab and press Final submit; your total is recorded. You may submit again until the lab closes; your best total counts." }),
@@ -1164,10 +1172,302 @@ async function showReport(id) {
     frame);
 }
 
+/* ------------------------------------------------------------------ surveys */
+
+const answered = (v) => v !== undefined && v !== null && v !== "" && !(Array.isArray(v) && !v.length);
+const answerList = (v) => (Array.isArray(v) ? v : answered(v) ? [v] : []);
+
+// Problems that block a submission (errors) and soft warnings, each {key, msg, rows?}. The same function
+// is in the backend (worker.js), which checks every submission again: keep the two in step.
+function surveyProblems(spec, a) {
+  const errors = [], warnings = [];
+  for (const q of spec.items.filter((it) => it.kind === "q" || it.kind === "consent")) {
+    const key = q.id || q.rows[0].id;
+    if (q.rows) {
+      const miss = q.rows.filter((r) => !answered(a[r.id]));
+      if (q.required && miss.length) {
+        errors.push({ key, rows: miss.map((r) => r.id),
+          msg: "Please answer every row. Missing: " + miss.map((r) => r.id.match(/^q\d+([a-z])_/)[1]).join(", ") + "." });
+      }
+      continue;
+    }
+    const v = a[q.id];
+    if (!answered(v)) { if (q.required) errors.push({ key, msg: q.missing_msg || spec.missing_msg }); continue; }
+    if (q.type === "multi") {
+      if (q.max_choices && v.length > q.max_choices) errors.push({ key, msg: q.max_msg || `Choose at most ${q.max_choices}.` });
+      const ex = (q.exclusive || []).find((c) => v.includes(c));
+      if (ex && v.length > 1) {
+        errors.push({ key, msg: `"${q.options.find((o) => o.code === ex).label}" cannot be combined with other options.` });
+      }
+    }
+    if ((q.options || []).some((o) => o.other) && answerList(v).includes("other")
+        && String(a[q.id + "_other"] || "").trim().length < 2) {
+      errors.push({ key, msg: 'Please say what "Other" is, in the box next to it.' });
+    }
+  }
+  for (const c of spec.checks || []) {
+    if (c.kind === "pair" && answered(a[c.a]) && answered(a[c.b])) {
+      const A = answerList(a[c.a]).includes(c.av), B = answerList(a[c.b]).includes(c.bv);
+      if (A && !B) errors.push({ key: c.b, msg: c.msg_a });
+      else if (!A && B) errors.push({ key: c.b, msg: c.msg_b });
+    } else if (c.kind === "warn") {
+      const v = answerList(a[c.q]);
+      if (v.includes(c.if) && c.with.some((x) => v.includes(x))) warnings.push({ key: c.q, msg: c.msg });
+    }
+  }
+  return { errors, warnings };
+}
+
+const SURVEY_AUTOSAVE_MS = 1500;
+
+// The survey form. Before the first submit, answers are saved as a draft a moment after each change;
+// Submit checks every answer. After submitting, changes are saved with "Update my answers" (checked
+// again). Closed: the answers are shown read-only. The instructor sees any survey as a preview (nothing saved).
+async function showSurvey(id) {
+  const g = state.gen;
+  state.lec = null;
+  const r = await api("GET", "/api/survey?id=" + encodeURIComponent(id));
+  if (!fresh(g)) return;
+  setBar();
+  $("view").className = "view";
+  const spec = r.spec, view = $("view");
+  const back = el("p", {}, el("a", { href: "#/", text: "← Lectures" }));
+  if (r.guest) {
+    view.replaceChildren(back, el("section", { class: "card" }, el("h1", { text: r.title }),
+      el("p", { text: "Only registered CS101 students can fill in this survey. If you are one, please contact the instructor." })));
+    return;
+  }
+  const a = r.response ? { ...r.response.answers } : {};
+  let submitted = r.response ? r.response.submitted : null;
+  let savedAt = r.response ? r.response.saved : null;
+  const writable = r.can_save || r.preview;
+  let dirty = false, timer = null, saving = null;
+  const qNodes = {};                 // key -> question box (keys as in surveyProblems)
+  const rowNodes = {};               // matrix row id -> row box
+
+  const status = el("div", { class: "sv-status" });
+  const footMsg = el("span", { class: "sv-footmsg" });
+  const draftBtn = el("button", { text: "Save draft", onclick: () => save(false) });
+  const submitBtn = el("button", { class: "primary", onclick: () => submit() });
+  const foot = el("div", { class: "sv-foot" }, footMsg, el("span", { class: "sv-btns" }, draftBtn, submitBtn));
+
+  function drawStatus() {
+    const parts = [];
+    if (r.preview) {
+      parts.push(el("p", {}, el("strong", { text: "Preview. " }),
+        `This is the form as students see it. Nothing you enter is saved. ${r.released ? "Released to students" : "Not released to students yet"}; deadline ${r.deadline}.`));
+    } else if (!r.can_save) {
+      parts.push(el("p", {}, el("strong", { text: `The survey closed on ${r.deadline}. ` }),
+        submitted ? `You submitted it on ${submitted}. Thank you!` : "You did not submit it."));
+    } else if (submitted) {
+      parts.push(el("p", {}, el("strong", { text: spec.after_submit })), el("p", { class: "small", text: `Submitted on ${submitted}. Open until ${r.deadline}.` }));
+    } else {
+      parts.push(el("p", {}, el("strong", { text: `Open until ${r.deadline}. ` }),
+        "Your answers are saved as a draft as you go. Press Submit at the end of the form."));
+    }
+    status.className = "sv-status" + (submitted && !r.preview ? " done" : r.preview ? " preview" : "");
+    status.replaceChildren(...parts);
+    draftBtn.hidden = !r.can_save || !!submitted;
+    submitBtn.hidden = !writable;
+    submitBtn.textContent = r.preview ? "Check answers (preview)" : submitted ? "Update my answers" : "Submit";
+    foot.hidden = !writable;
+    if (!writable) return;
+    footMsg.className = "sv-footmsg";
+    footMsg.textContent = r.preview ? "Preview: nothing is saved."
+      : saving ? "Saving..."
+      : dirty && submitted ? "Changes not saved yet. Press Update my answers."
+      : dirty ? "Not saved yet."
+      : submitted ? "Submitted."
+      : savedAt ? `Draft saved (${savedAt}).` : "Nothing saved yet.";
+  }
+
+  function changed(key) {
+    const box = qNodes[key];
+    if (box && box.classList.contains("sv-bad")) { box.classList.remove("sv-bad"); box.querySelector(".sv-msg").textContent = ""; }
+    dirty = true;
+    if (r.can_save && !submitted) { clearTimeout(timer); timer = setTimeout(() => save(false), SURVEY_AUTOSAVE_MS); }
+    drawStatus();
+  }
+
+  async function save(submit) {
+    clearTimeout(timer);
+    if (!r.can_save) return false;
+    if (saving) await saving.catch(() => {});
+    const body = { id: r.id, answers: a, submit };
+    const was = JSON.stringify(a);
+    saving = api("POST", "/api/survey/save", body);
+    drawStatus();
+    try {
+      const res = await saving;
+      savedAt = res.saved;
+      if (res.submitted) submitted = res.submitted;
+      if (JSON.stringify(a) === was) dirty = false;
+      return true;
+    } catch (e) {
+      footMsg.className = "sv-footmsg err";
+      if (submit) alert(e.message);
+      saving = null;
+      footMsg.textContent = "Not saved: " + e.message;
+      if (!submit && !submitted && (e.status === 0 || e.status >= 500)) timer = setTimeout(() => save(false), 10000);
+      return false;
+    } finally {
+      if (saving) { saving = null; drawStatus(); }
+    }
+  }
+
+  function showProblem(key, msg, rows) {
+    const box = qNodes[key];
+    if (!box) return;
+    box.classList.add("sv-bad");
+    const m = box.querySelector(".sv-msg");
+    m.textContent = m.textContent ? m.textContent + " " + msg : msg;
+    for (const rid of rows || []) rowNodes[rid].classList.add("sv-bad");
+  }
+
+  async function submit() {
+    for (const b of Object.values(qNodes)) { b.classList.remove("sv-bad"); b.querySelector(".sv-msg").textContent = ""; }
+    for (const b of Object.values(rowNodes)) b.classList.remove("sv-bad");
+    const p = surveyProblems(spec, a);
+    const order = Object.keys(qNodes);
+    const first = (list) => qNodes[list.map((x) => x.key).sort((x, y) => order.indexOf(x) - order.indexOf(y))[0]];
+    if (p.errors.length) {
+      for (const e of p.errors) showProblem(e.key, e.msg, e.rows);
+      const n = new Set(p.errors.map((e) => e.key)).size;
+      footMsg.className = "sv-footmsg err";
+      footMsg.textContent = `${n} question${n === 1 ? " needs" : "s need"} an answer or a change (marked in red).`;
+      first(p.errors).scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
+    if (p.warnings.length && !confirm(p.warnings.map((w) => w.msg).join("\n\n") + "\n\nPress OK to submit, or Cancel to check it.")) {
+      first(p.warnings).scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
+    if (r.preview) {
+      footMsg.className = "sv-footmsg ok";
+      footMsg.textContent = "Preview: all checks passed. Nothing was saved.";
+      return;
+    }
+    submitBtn.disabled = true;
+    const ok = await save(true);
+    submitBtn.disabled = false;
+    if (ok) { drawStatus(); status.scrollIntoView({ behavior: "smooth", block: "center" }); }
+  }
+
+  // ---- inputs
+  const uid = (key) => "sv_" + key;
+  function choices(q, key, compact) {
+    const multi = q.type === "multi";
+    const box = el("div", { class: "sv-opts" + (compact ? " compact" : "") });
+    const inputs = [];
+    const note = el("div", { class: "sv-note" });
+    const read = () => (multi ? q.options.filter((o, i) => inputs[i].checked).map((o) => o.code) : (q.options.find((o, i) => inputs[i].checked) || {}).code);
+    const onChange = (i) => {
+      note.textContent = "";
+      const o = q.options[i];
+      if (multi && inputs[i].checked) {
+        const ex = q.exclusive || [];
+        q.options.forEach((p, j) => { if (j !== i && (ex.includes(o.code) || ex.includes(p.code))) inputs[j].checked = false; });
+        if (q.max_choices && read().length > q.max_choices) { inputs[i].checked = false; note.textContent = q.max_msg || `Choose at most ${q.max_choices}.`; }
+      }
+      const v = read();
+      if (v === undefined || (multi && !v.length)) delete a[key]; else a[key] = v;
+      if (otherBox) otherBox.disabled = !writable || !answerList(a[key]).includes("other");
+      changed(qKey);
+    };
+    let otherBox = null;
+    const qKey = q.rows ? q.rows[0].id : key;
+    q.options.forEach((o, i) => {
+      const inp = el("input", { type: multi ? "checkbox" : "radio", name: uid(key), value: o.code });
+      inp.checked = answerList(a[key]).includes(o.code);
+      inp.addEventListener("change", () => onChange(i));
+      inputs.push(inp);
+      const lab = el("label", { class: "sv-opt" }, inp, el("span", { text: o.label }));
+      box.append(lab);
+      if (o.other) {
+        otherBox = el("input", { type: "text", class: "sv-other", maxlength: spec.other_maxlen || 200, placeholder: "Please say",
+          "aria-label": o.label, value: a[key + "_other"] || "" });
+        otherBox.disabled = !writable || !inp.checked;
+        otherBox.addEventListener("input", () => { if (otherBox.value) a[key + "_other"] = otherBox.value; else delete a[key + "_other"]; changed(qKey); });
+        box.append(otherBox);
+      }
+    });
+    box.append(note);
+    return box;
+  }
+
+  function scale(q, key, qKey) {
+    const row = el("div", { class: "sv-scale" + (q.agree ? " agree" : "") });
+    for (let v = q.min; v <= q.max; v++) {
+      const inp = el("input", { type: "radio", name: uid(key), value: String(v), "aria-label": `${v}${q.labels[v] ? " = " + q.labels[v] : ""}` });
+      inp.checked = a[key] === v;
+      inp.addEventListener("change", () => { a[key] = v; changed(qKey); });
+      row.append(el("label", { class: "sv-pt" }, inp, el("span", { class: "sv-n", text: String(v) }),
+        q.agree ? el("span", { class: "sv-l", text: q.labels[v] }) : null));
+    }
+    if (q.agree) return row;
+    return el("div", {}, row, el("div", { class: "sv-ends" },
+      el("span", { text: `${q.min} = ${q.labels[q.min]}` }), el("span", { text: `${q.max} = ${q.labels[q.max]}` })));
+  }
+
+  function longText(q, key) {
+    const max = q.maxlen || 2000;
+    const ta = el("textarea", { rows: 4, maxlength: max, name: uid(key), "aria-label": q.text });
+    ta.value = a[key] || "";
+    const count = el("div", { class: "sv-count" });
+    const upd = () => { count.textContent = `${ta.value.trim().length} / ${max}`; };
+    ta.addEventListener("input", () => { if (ta.value) a[key] = ta.value; else delete a[key]; upd(); changed(key); });
+    upd();
+    return el("div", {}, ta, count);
+  }
+
+  function question(q) {
+    const key = q.id || q.rows[0].id;
+    const head = q.kind === "consent"
+      ? [el("h2", { class: "sv-ctitle", text: q.title }), el("p", { class: "sv-qt", text: q.text })]
+      : [el("p", { class: "sv-qt" }, el("span", { class: "sv-no", text: q.no + "." }), " ", q.text,
+        q.required ? null : el("span", { class: "sv-opt-tag", text: " (optional)" }),
+        q.max_choices ? el("span", { class: "sv-hint", text: ` Choose up to ${q.max_choices}.` }) : null)];
+    let body;
+    if (q.rows) {
+      body = el("div", { class: "sv-rows" }, q.rows.map((rw) => {
+        const letter = rw.id.match(/^q\d+([a-z])_/)[1];
+        const box = el("div", { class: "sv-row" }, el("p", { class: "sv-rt" }, el("span", { class: "sv-no", text: letter + "." }), " ", rw.text),
+          q.type === "scale" ? scale(q, rw.id, key) : choices(q, rw.id, true));
+        rowNodes[rw.id] = box;
+        return box;
+      }));
+    } else if (q.type === "scale") body = scale(q, q.id, key);
+    else if (q.type === "long") body = longText(q, q.id);
+    else body = choices(q, q.id, false);
+    const box = el("section", { class: "sv-q" + (q.kind === "consent" ? " sv-consent" : ""), id: "svq-" + key }, ...head, body,
+      el("div", { class: "sv-msg", role: "alert" }));
+    qNodes[key] = box;
+    return box;
+  }
+
+  const form = el("fieldset", { class: "sv-form" });
+  if (!writable) form.disabled = true;
+  for (const it of spec.items) {
+    if (it.kind === "section") {
+      form.append(el("h2", { class: "sv-sec", text: it.title }));
+      if (it.html) form.append(el("div", { class: "sv-secintro", html: it.html }));
+    }
+    else form.append(question(it));
+  }
+  drawStatus();
+  view.replaceChildren(back, el("header", { class: "welcome" }, el("h1", { text: spec.title })), status,
+    el("div", { class: "sv-intro", html: spec.intro_html || "" }), form, foot);
+  // leaving the page (route() calls it) or the app with an unsaved draft: save it now
+  surveyFlush = () => { if (dirty && r.can_save && !submitted) save(false); };
+}
+let surveyFlush = null;
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden" && surveyFlush) surveyFlush(); });
+
 /* ------------------------------------------------------------------ routing */
 
 async function route() {
   const g = ++state.gen;
+  if (surveyFlush) { surveyFlush(); surveyFlush = null; }
   stopPolling();
   const toast = document.querySelector(".toast");
   if (toast) toast.remove();
@@ -1182,6 +1482,7 @@ async function route() {
     else if (location.hash === "#/project") await showProject();
     else if (location.hash === "#/reports") await showReports();
     else if (location.hash.startsWith("#/report/")) await showReport(decodeURIComponent(location.hash.slice(9)));
+    else if (location.hash.startsWith("#/survey/")) await showSurvey(decodeURIComponent(location.hash.slice(9)));
     else if (m) await openPractice(decodeURIComponent(m[1]));
     else await showList();
   } catch (e) {

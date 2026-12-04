@@ -8,6 +8,7 @@
      #/instructor/labs            Labs: online labs (Start with a deadline, Close, move the deadline, Restart)
      #/instructor/lab/<id>        one online lab instance: every student's best score (+ CSV download)
      #/instructor/project         Team project: open/close submissions, schedule, PDFs, rubric grading, contributions, release
+     #/instructor/survey          Survey: release, deadline, submissions so far, CSV of all responses, preview of the form
      #/instructor/marks           Marks: the gradebook (items, categories, weighted total, attendance flags)
      #/instructor/student/<email> one student: their "My marks" page as they see it, and attendance details
      #/instructor/questions       Questions: the active lecture with "Open for students" and "Show answer"
@@ -24,7 +25,7 @@
   function nav(current) {
     const link = (href, text, key) => el("a", { href, class: current === key ? "on" : "", target: "_blank", rel: "noopener", text });
     return el("nav", { class: "inav" }, link("#/instructor", "Lectures", "home"), link("#/instructor/attendance", "Attendance", "att"),
-      link("#/instructor/labs", "Labs", "labs"), link("#/instructor/project", "Team project", "project"), link("#/instructor/marks", "Marks", "marks"),
+      link("#/instructor/labs", "Labs", "labs"), link("#/instructor/project", "Team project", "project"), link("#/instructor/survey", "Survey", "survey"), link("#/instructor/marks", "Marks", "marks"),
       link("#/instructor/questions", "Questions", "questions"));
   }
 
@@ -472,6 +473,44 @@
         el("thead", {}, el("tr", {}, ["Roll", "Name", "Best", "Submits", "First submit", "Last submit"].map((h) => el("th", { text: h })))), body)));
   }
 
+  /* ---------------------------------------------------------------- surveys */
+  async function surveys(g) {
+    pageStart("survey");
+    const r = await api("GET", "/api/admin/surveys");
+    if (!fresh(g)) return;
+    const view = $("view");
+    if (!r.surveys.length) {
+      view.append(el("p", { class: "muted", text: "No survey uploaded yet (tools/survey_upload.py)." }));
+      return;
+    }
+    for (const s of r.surveys) {
+      const when = whenInput(s.deadline_ms);
+      const csv = el("button", { text: "Download responses (CSV)", onclick: async () => {
+        const res = await fetch(CFG.backend + "/api/admin/survey.csv?id=" + encodeURIComponent(s.id), { headers: { Authorization: "Bearer " + store.get("lec:token") } });
+        if (!res.ok) return alert("Download failed.");
+        const a = el("a", { href: URL.createObjectURL(await res.blob()), download: `survey_${s.id}.csv` });
+        document.body.append(a); a.click(); a.remove();
+      } });
+      const rel = el("button", { class: s.released ? "" : "primary", text: s.released ? "Unrelease (hide from students)" : "Release to students", onclick: async () => {
+        const msg = s.released ? `Hide "${s.title}" from students? Their answers are kept.`
+          : `Release "${s.title}" to all students now? They can fill it in until ${s.deadline}.`;
+        if (confirm(msg) && await act("/api/admin/survey-state", { id: s.id, released: !s.released })) route(++state.gen);
+      } });
+      const setDl = el("button", { class: "small", text: "Change deadline", onclick: async () => {
+        const t = new Date(when.value).getTime();
+        if (Number.isFinite(t) && confirm(`The survey will be open until ${new Date(t).toLocaleString()}.`) && await act("/api/admin/survey-state", { id: s.id, deadline: t })) route(++state.gen);
+      } });
+      view.append(el("section", { class: "card labcard" },
+        el("h2", {}, s.title, el("span", { class: "muted small", text: `  ${s.id} · ${s.questions} questions · ${s.marks} marks for submitting · form uploaded ${s.updated}` })),
+        el("p", {}, el("strong", { text: s.released ? "Released to students. " : "Not released (only you can open it). " }),
+          `${s.open ? "Open" : "Closed"}: deadline ${s.deadline}.`),
+        el("p", { text: `${s.submitted} of ${r.students} students submitted; ${plural(s.started - s.submitted, "more student")} with a draft only.` + (s.last ? ` Last saved ${s.last}.` : "") }),
+        el("div", { class: "actions" }, newTab(`#/survey/${encodeURIComponent(s.id)}`, "Preview the form", "primary"), rel, csv),
+        el("div", { class: "actions" }, el("label", { class: "small" }, "Deadline ", when), setDl)));
+    }
+    view.append(el("p", { class: "muted small", text: "The CSV has one row per student who saved anything (roll, times, edits after submitting, device) and one column per answer, with option codes (several joined by ;). Completion marks come from a gradebook part with the source {\"survey\": id}." }));
+  }
+
   /* ---------------------------------------------------------------- team project */
   async function project(g) {
     pageStart("project");
@@ -653,6 +692,7 @@
     if (h === "#/instructor/marks") return marks(g);
     if (h === "#/instructor/labs") return labs(g);
     if (h === "#/instructor/project") return project(g);
+    if (h === "#/instructor/survey") return surveys(g);
     if ((m = h.match(/^#\/instructor\/lab\/(\d+)$/))) return labPage(Number(m[1]), g);
     if (h === "#/instructor/questions") return questionsPage(g);
     if ((m = h.match(/^#\/instructor\/student\/(.+)$/))) return student(decodeURIComponent(m[1]), g);
