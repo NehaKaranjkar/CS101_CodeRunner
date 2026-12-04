@@ -362,3 +362,6 @@ td.nowrap input.rub { width: 64px; text-align: right; }
 .savebar { position: sticky; top: calc(var(--barh, 52px) + 4px); z-index: 4; display: flex; align-items: center; gap: 12px;
   background: var(--panel); border: 1px solid var(--rule); border-radius: 8px; padding: 8px 12px; margin: 10px 0; box-shadow: 0 2px 6px rgba(0,0,0,.08); }
 input.err { border-color: #c0392b; background: #fdecea; }
+
+/* my reports: the report page in a sandboxed frame */
+iframe.report { width: 100%; min-height: 70vh; border: 1px solid var(--rule); border-radius: 8px; background: #fff; display: block; }

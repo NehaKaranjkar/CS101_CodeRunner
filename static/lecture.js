@@ -385,7 +385,8 @@ async function showList() {
     el("header", { class: "welcome" }, el("h1", { text: r.course || "CS101" }),
       el("p", { text: "Welcome to the class!" }),
       state.me.on_roster ? el("div", { class: "actions" }, el("a", { class: "btn", href: "#/marks", text: "My marks and attendance" }),
-        el("a", { class: "btn", href: "#/project", text: "Team project" })) : null),
+        el("a", { class: "btn", href: "#/project", text: "Team project" }),
+        el("a", { class: "btn", href: "#/reports", text: "My reports" })) : null),
     now ? el("section", {}, el("h2", { text: "Today" }), el("ul", { class: "llist" }, now)) : null,
     labs.length ? el("section", {}, el("h2", { text: "Labs open now" }),
       el("p", { class: "muted small", text: "You need the lab password from your instructor. Solve the lab and press Final submit; your total is recorded. You may submit again until the lab closes; your best total counts." }),
@@ -1122,6 +1123,47 @@ async function showProject() {
   $("view").replaceChildren(...parts.filter(Boolean));
 }
 
+/* ------------------------------------------------------------------ my reports (only the student's own) */
+
+async function showReports() {
+  const g = state.gen;
+  state.lec = null;
+  const r = await api("GET", "/api/my-reports");
+  if (!fresh(g)) return;
+  setBar();
+  $("view").className = "view";
+  $("view").replaceChildren(el("p", {}, el("a", { href: "#/", text: "← Lectures" })),
+    el("header", { class: "welcome" }, el("h1", { text: "My reports" })),
+    r.reports.length
+      ? el("ul", { class: "llist" }, r.reports.map((x) => el("li", {}, el("a", { class: "lcard past", href: "#/report/" + encodeURIComponent(x.id) },
+        el("span", { class: "lt", text: x.title }), el("span", { class: "lm", text: "Updated " + x.updated })))))
+      : el("p", { class: "muted", text: "No reports yet." }),
+    el("p", { class: "muted small", text: "Only you can see your reports. If something looks wrong, please contact the instructor." }));
+}
+
+// The report is a self-contained page without scripts, shown in a sandboxed frame (no scripts can run in it).
+async function showReport(id) {
+  const g = state.gen;
+  state.lec = null;
+  const r = await api("GET", "/api/my-report?id=" + encodeURIComponent(id));
+  if (!fresh(g)) return;
+  setBar();
+  $("view").className = "view";
+  const frame = el("iframe", { class: "report", title: r.title, sandbox: "allow-same-origin", srcdoc: r.html });
+  const fit = () => { try { frame.style.height = frame.contentDocument.documentElement.scrollHeight + 20 + "px"; } catch (e) { /* keep the default height */ } };
+  frame.addEventListener("load", () => { fit(); setTimeout(fit, 300); });
+  window.addEventListener("resize", fit);
+  const openTab = () => {
+    const url = URL.createObjectURL(new Blob([r.html], { type: "text/html" }));
+    const w = window.open(url, "_blank");
+    if (!w) location.href = url;
+  };
+  $("view").replaceChildren(el("p", {}, el("a", { href: "#/reports", text: "← My reports" })),
+    el("header", { class: "welcome" }, el("h1", { text: r.title }),
+      el("div", { class: "actions" }, el("button", { text: "Open in a new tab (to print or save as PDF)", onclick: openTab }))),
+    frame);
+}
+
 /* ------------------------------------------------------------------ routing */
 
 async function route() {
@@ -1138,6 +1180,8 @@ async function route() {
     else if (location.hash === "#/now") await openNow();
     else if (location.hash === "#/marks") await showMarks();
     else if (location.hash === "#/project") await showProject();
+    else if (location.hash === "#/reports") await showReports();
+    else if (location.hash.startsWith("#/report/")) await showReport(decodeURIComponent(location.hash.slice(9)));
     else if (m) await openPractice(decodeURIComponent(m[1]));
     else await showList();
   } catch (e) {

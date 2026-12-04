@@ -216,7 +216,7 @@ async function loadExam() {
   setupEditor();
   for (const k of Object.keys(docs)) delete docs[k];
   for (const q of EXAM.status.questions) {
-    docs[q.no] = CodeMirror.Doc(q.code, "python");
+    docs[q.no] = CodeMirror.Doc(q.code, isText(q.no) ? "text/plain" : "python");
     serverCode[q.no] = q.code;
   }
   $("tb-mode").textContent = MODE_LABEL[EXAM.mode] || "";
@@ -273,6 +273,8 @@ document.addEventListener("click", (e) => {
   }
 });
 
+// Text questions (exam team-project questions): a written answer, saved but not graded.
+function isText(no) { return !!(EXAM && EXAM.questions[no - 1] && EXAM.questions[no - 1].kind === "text"); }
 function isDirty(no) { return docs[no] && docs[no].getValue() !== serverCode[no]; }
 
 function buildNav() {
@@ -290,7 +292,9 @@ function buildNav() {
     nav.append(a);
   }
   const lg = el("div", { class: "legend" });
-  for (const [c, t] of [["var(--correct)", "correct"], ["var(--wrong)", "wrong"], ["var(--idle)", "not attempted"], ["var(--edited)", "changed, not checked"]]) {
+  const keys = [["var(--correct)", "correct"], ["var(--wrong)", "wrong"], ["var(--idle)", "not attempted"], ["var(--edited)", "changed, not checked"]];
+  if (EXAM.questions.some((q) => q.kind === "text")) keys.push(["var(--answered)", "answered (written)"]);
+  for (const [c, t] of keys) {
     const i = el("i"); i.style.background = c;
     lg.append(el("span", {}, i, t));
   }
@@ -323,7 +327,7 @@ function refreshNavItem(no) {
 function showTries(no) {
   const q = STATUS.questions[no - 1];
   const c = $("try-chip");
-  c.hidden = !EXAM.penalty_on;
+  c.hidden = !EXAM.penalty_on || isText(no);
   if (c.hidden) return;
   const solved = q.state === "correct";
   const pct = solved ? q.penalty_pct : q.next_penalty_pct;
@@ -424,7 +428,11 @@ function openQuestion(no) {
   $("prev-label").textContent = q.no > 1 ? `${q.no - 1}. ${EXAM.questions[q.no - 2].title}` : "Previous";
   $("next-label").textContent = q.no < n ? `${q.no + 1}. ${EXAM.questions[q.no].title}` : "Next";
   if (narrow()) toggleNav(false);
-  $("q-mark").textContent = `${fmt(q.mark)} mark${q.mark === 1 ? "" : "s"}`;
+  const text = q.kind === "text";
+  $("q-mark").textContent = text ? "graded later: write your answer and Save" : `${fmt(q.mark)} mark${q.mark === 1 ? "" : "s"}`;
+  $("btn-precheck").hidden = $("btn-check").hidden = text;
+  cm.setOption("lineNumbers", !text);
+  cm.setOption("lineWrapping", text);
   $("q-text").innerHTML = q.html;        // written by the instructor
   renderExamples(q.examples);
   $("btn-fill").hidden = !q.answer;          // only present in instructor preview from XML
@@ -559,6 +567,7 @@ $("btn-submit").addEventListener("click", () => {
   const s = STATUS.summary;
   const pending = STATUS.questions.filter((q) => q.modified || isDirty(q.no)).length;
   const lines = [`Correct: ${s.correct}, wrong: ${s.wrong}, not attempted: ${s.not_attempted}. Marks so far: ${fmt(s.marks)} / ${fmt(s.max_marks)}.`];
+  if (s.text_total) lines.push(`Written answers saved: ${s.text_answered} of ${s.text_total}.`);
   if (pending) lines.push(`${pending} answer(s) were changed after their last Check. They will be graded now` +
     (EXAM.penalty_on ? ", and this counts as a try (like pressing Check) for each of them." : "."));
   if (EXAM.mode === "lab") lines.push(STATUS.lab && (STATUS.lab.guest || STATUS.lab.preview) ? "Nothing is recorded for you (guest or preview)."
@@ -691,11 +700,13 @@ function showDone(status) {
   $("done-marks").textContent = `${fmt(s.marks)} / ${fmt(s.max_marks)} marks`;
   const rows = $("done-rows");
   rows.textContent = "";
-  const label = { correct: "Correct", wrong: "Wrong", not_attempted: "Not attempted" };
+  const label = { correct: "Correct", wrong: "Wrong", not_attempted: "Not attempted", answered: "Answered" };
   for (const q of status.questions) {
     const title = EXAM ? EXAM.questions[q.no - 1].title : "";
+    const text = q.kind === "text";
     rows.append(el("tr", {}, el("td", { text: String(q.no) }), el("td", { text: title }),
-      el("td", { class: "r-" + q.state, text: label[q.state] }), el("td", { text: `${fmt(q.marks)} / ${fmt(q.max_marks)}` })));
+      el("td", { class: "r-" + q.state, text: text && q.state !== "answered" ? "Not answered" : label[q.state] }),
+      el("td", { text: text ? "graded later" : `${fmt(q.marks)} / ${fmt(q.max_marks)}` })));
   }
   $("done-path").textContent = exam && EXAM.sol_path ? "Your answers are saved in " + EXAM.sol_path + ". You may close this window." : "";
   const acts = $("done-actions");

@@ -11,6 +11,7 @@
   --wrong: #b3322a;
   --idle: #98a2ad;
   --edited: #b7791f;
+  --answered: #3a6ea5;
   --sans: "Ubuntu", "Noto Sans", "DejaVu Sans", system-ui, sans-serif;
   --mono: "Ubuntu Mono", "DejaVu Sans Mono", "Liberation Mono", monospace;
 }
@@ -84,6 +85,7 @@ nav .num {
 }
 nav .correct .num { background: var(--correct); }
 nav .wrong .num { background: var(--wrong); }
+nav .answered .num { background: var(--answered); }
 nav .title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
 nav .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--edited); flex-shrink: 0; visibility: hidden; }
 nav a.edited .dot { visibility: visible; }
@@ -141,6 +143,7 @@ table.summary { width: 100%; border-collapse: collapse; font-size: 14px; }
 table.summary th, table.summary td { border-bottom: 1px solid var(--rule); padding: 6px 8px; text-align: left; }
 table.summary td.r-correct { color: var(--correct); font-weight: 500; }
 table.summary td.r-wrong { color: var(--wrong); font-weight: 500; }
+table.summary td.r-answered { color: var(--answered); font-weight: 500; }
 table.summary td.r-not_attempted { color: var(--ink-soft); }
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
